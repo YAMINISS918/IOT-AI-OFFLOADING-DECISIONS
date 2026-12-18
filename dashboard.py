@@ -21,7 +21,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-API_DEFAULT = "https://iot-ai-offloading-decisions-1.onrender.com/"
+API_DEFAULT = "https://iot-ai-offloading-decisions-1.onrender.com"
 REFRESH_MS = 2000
 MAX_HISTORY = 150
 
