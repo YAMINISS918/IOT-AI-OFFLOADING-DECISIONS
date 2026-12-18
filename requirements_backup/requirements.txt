@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+streamlit
+pandas
+numpy
+scikit-learn
+tensorflow
+psutil
+requests
+joblib
+matplotlib
+plotly
+streamlit-autorefresh
