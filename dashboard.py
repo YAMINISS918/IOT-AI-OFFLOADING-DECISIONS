@@ -3,6 +3,7 @@ import uuid
 import platform
 import subprocess
 import re
+import math
 
 import pandas as pd
 import requests
@@ -215,12 +216,24 @@ def measure_ping(host="8.8.8.8", timeout_seconds=2):
     return None
 
 
+def measure_api_rtt(api_url, timeout_seconds=3):
+    """Measure HTTP round-trip time to the configured FastAPI health endpoint.
+
+    This is application-level RTT, not ICMP ping. A remote API URL measures
+    the path to that server; 127.0.0.1 measures only local loopback latency.
+    """
+    started = time.perf_counter()
+    response = requests.get(f"{api_url.rstrip('/')}/health", timeout=timeout_seconds)
+    response.raise_for_status()
+    return max((time.perf_counter() - started) * 1000.0, 0.1)
+
+
 def safe_float(value, default=None):
     try:
         if value is None:
             return default
         number = float(value)
-        return number if pd.notna(number) else default
+        return number if math.isfinite(number) else default
     except (TypeError, ValueError):
         return default
 
@@ -255,7 +268,10 @@ def call_predict(api_url, device_id, bandwidth, latency, cpu, task_size,
         timeout=20,
     )
     response.raise_for_status()
-    return response.json()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise ValueError("The prediction API must return a JSON object.")
+    return result
 
 
 def render_prediction(result):
@@ -276,6 +292,8 @@ def render_prediction(result):
         return
 
     net = result.get("network_condition") or {}
+    if not isinstance(net, dict):
+        net = {}
     predicted = safe_float(result.get("predicted_latency"))
     a, b, c = st.columns(3)
     a.metric("AI recommendation", result.get("recommended_execution", "UNKNOWN"))
@@ -292,7 +310,9 @@ def render_prediction(result):
 
     with st.expander("AI decision explanation", expanded=True):
         reasons = result.get("reasons") or []
-        if reasons:
+        if isinstance(reasons, str):
+            reasons = [reasons]
+        if isinstance(reasons, (list, tuple)) and reasons:
             for reason in reasons:
                 st.write(f"• {reason}")
         else:
@@ -381,15 +401,21 @@ with right:
 if mode == "Real-Time Monitoring":
     st.markdown("### Overview")
     uploaded = st.file_uploader(
-        "Upload a task file to evaluate its offloading destination",
+        "Select a task file (its size is used for the offloading recommendation)",
         key="monitor_task",
+        help="This version sends task size to the API, not the file contents. It does not execute or transfer the uploaded file.",
     )
 
     task_size_mb = None
     task_name = "No task uploaded"
+    current_task_signature = (uploaded.name, uploaded.size) if uploaded is not None else None
+    if st.session_state.get("last_task_signature") != current_task_signature:
+        st.session_state.live_result = None
+        st.session_state.last_task_signature = current_task_signature
+
     if uploaded is not None:
         task_name = uploaded.name
-        task_size_mb = len(uploaded.getvalue()) / (1024 * 1024)
+        task_size_mb = uploaded.size / (1024 * 1024)
         st.caption(f"Selected task: {task_name} · {task_size_mb:.4f} MB")
 
     if st.session_state.live_running:
@@ -402,10 +428,22 @@ if mode == "Real-Time Monitoring":
             ram = safe_float(measured.get("memory_usage"))
             bandwidth = safe_float(measured.get("bandwidth"))
             latency = safe_float(measured.get("latency"))
+            latency_source = "system monitor" if latency is not None else None
 
-            # The monitor's latency is None in some environments; try a real ping.
+            # First fallback: ICMP ping. Some networks/firewalls block ICMP.
             if latency is None:
                 latency = measure_ping()
+                if latency is not None:
+                    latency_source = "ICMP ping"
+
+            # Second fallback: measured HTTP RTT to the configured FastAPI server.
+            # This lets the dashboard continue when ICMP is blocked.
+            if latency is None:
+                try:
+                    latency = measure_api_rtt(api_url)
+                    latency_source = "FastAPI HTTP RTT"
+                except requests.RequestException:
+                    latency = None
 
             row = {
                 "time": time.strftime("%H:%M:%S"),
@@ -416,6 +454,7 @@ if mode == "Real-Time Monitoring":
                 "ram_%": ram,
                 "traffic_mbps": bandwidth,
                 "latency_ms": latency,
+                "latency_source": latency_source or "unavailable",
                 "model_status": "measurement_only",
                 "decision": "Upload a task to request a recommendation",
                 "predicted_latency_ms": None,
@@ -440,13 +479,25 @@ if mode == "Real-Time Monitoring":
                     row["decision"] = result.get("recommended_execution", "Collecting data")
                     row["predicted_latency_ms"] = safe_float(result.get("predicted_latency"))
                     network = result.get("network_condition") or {}
+                    if not isinstance(network, dict):
+                        network = {}
                     row["network_condition"] = network.get("condition", "N/A")
                     st.session_state.last_error = None
                 except requests.RequestException as exc:
+                    st.session_state.live_result = None
                     st.session_state.last_error = f"Prediction API error: {exc}"
                     row["model_status"] = "api_error"
+                except (ValueError, TypeError) as exc:
+                    st.session_state.live_result = None
+                    st.session_state.last_error = f"Invalid prediction API response: {exc}"
+                    row["model_status"] = "invalid_api_response"
             elif uploaded is not None:
-                row["model_status"] = "ping_unavailable"
+                row["model_status"] = "latency_unavailable"
+                st.session_state.live_result = None
+                st.session_state.last_error = (
+                    "Latency could not be measured using the system monitor, ICMP ping, "
+                    "or the FastAPI health endpoint. Check the API URL and network."
+                )
             else:
                 row["model_status"] = "measurement_only"
 
@@ -470,7 +521,9 @@ if mode == "Real-Time Monitoring":
     m1.metric("CPU USAGE", metric_text(cpu_now, "%"))
     m2.metric("RAM USAGE", metric_text(ram_now, "%"))
     m3.metric("NETWORK TRAFFIC", metric_text(bandwidth_now, " Mbps", 2))
-    m4.metric("PING LATENCY", metric_text(latency_now, " ms"))
+    m4.metric("NETWORK LATENCY", metric_text(latency_now, " ms"))
+    if not df.empty and "latency_source" in df:
+        st.caption("Latency measurement source: " + str(df["latency_source"].iloc[-1]))
 
     st.markdown("### Performance telemetry")
     chart_left, chart_right = st.columns([1.6, 1])
@@ -484,7 +537,7 @@ if mode == "Real-Time Monitoring":
                 chart = chart.dropna().set_index("timestamp")
                 st.line_chart(chart, height=260)
             else:
-                st.info("Latency readings will appear here. Check that this computer can ping 8.8.8.8.")
+                st.info("Latency readings will appear here. If ICMP ping is blocked, the app tries an HTTP round-trip to the configured FastAPI server.")
 
         with st.container(border=True):
             st.markdown("**CPU and RAM utilization**")
@@ -587,7 +640,7 @@ if mode == "Real-Time Monitoring":
     if not df.empty:
         display_cols = [
             "time", "task", "cpu_%", "ram_%", "traffic_mbps",
-            "latency_ms", "model_status", "network_condition", "decision",
+            "latency_ms", "latency_source", "model_status", "network_condition", "decision",
         ]
         display_cols = [col for col in display_cols if col in df.columns]
         st.dataframe(df[display_cols].tail(20), use_container_width=True, hide_index=True)
@@ -611,12 +664,13 @@ if mode == "Real-Time Monitoring":
 else:
     st.markdown("### Manual scenario analysis")
     st.write(
-        "Enter the scenario once. The dashboard will automatically submit "
-        "10 sequential samples to the API using these values."
+        "Enter a scenario once. The dashboard submits the same values 10 times "
+        "to let the backend complete its configured warm-up, if applicable."
     )
     st.info(
-        "Note: these are repeated manual scenario values, not 10 independent "
-        "live sensor measurements. For live readings, use Real-Time Monitoring."
+        "Simulation only: these are repeated identical inputs, not 10 independent "
+        "sensor measurements. Do not use this mode as evidence of live IoT telemetry. "
+        "For live readings, use Real-Time Monitoring."
     )
 
     with st.form("manual_iot_form"):
@@ -640,7 +694,8 @@ else:
         )
 
     if submitted:
-        progress = st.progress(0, text="Starting automatic sample collection...")
+        st.session_state.manual_result = None
+        progress = st.progress(0, text="Starting scenario sample submission...")
         status_area = st.empty()
         final_result = None
         manual_device_id = st.session_state.device_id + "_manual"
@@ -670,15 +725,15 @@ else:
                     time.sleep(0.15)
 
             st.session_state.manual_result = final_result
-            progress.progress(100, text="Sample collection complete.")
-            status_area.success("10 samples submitted. Latest API result:")
+            progress.progress(100, text="Scenario submission complete.")
+            status_area.success("10 repeated scenario samples submitted. Latest API result:")
         except requests.RequestException as exc:
             st.error(
-                f"API request failed during sample collection. "
+                f"API request failed during scenario submission. "
                 f"Check the FastAPI server and URL. Details: {exc}"
             )
         except Exception as exc:
-            st.error(f"Automatic collection failed: {exc}")
+            st.error(f"Scenario submission failed: {exc}")
 
     render_prediction(st.session_state.manual_result)
 
